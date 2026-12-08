@@ -29,9 +29,11 @@ tool body on the single-threaded COM executor.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 import logging
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -86,10 +88,13 @@ LAUNCH_APPROVABLE_POINTS: tuple[str, ...] = (SAVE_POINT,)
 #: person answered the dialog, or the launch option answers for its points.
 APPROVED_BY_USER = "user"
 APPROVED_BY_LAUNCH = "launch"
+#: A person answered a native Windows dialog the server itself showed,
+#: because the client could not show the question (--native-confirm).
+APPROVED_BY_NATIVE = "native"
 
 #: The approvers a yes may name. A gate goes on only for one of them: any
 #: other value, an empty ``approved_by`` included, is refused (fail closed).
-APPROVERS = (APPROVED_BY_USER, APPROVED_BY_LAUNCH)
+APPROVERS = (APPROVED_BY_USER, APPROVED_BY_LAUNCH, APPROVED_BY_NATIVE)
 
 
 def confirmed_key(approved_by: str) -> str:
@@ -98,6 +103,8 @@ def confirmed_key(approved_by: str) -> str:
     ``confirmed_by_user``."""
     if approved_by == APPROVED_BY_LAUNCH:
         return "confirmed_by_launch"
+    if approved_by == APPROVED_BY_NATIVE:
+        return "confirmed_by_native_dialog"
     return "confirmed_by_user"
 
 #: Static tool -> point map.  ``all_writes`` is resolved from the tool's
@@ -666,6 +673,89 @@ async def _modern_answer(
     ))
 
 
+# --- Native dialog (--native-confirm) ----------------------------------------
+#
+# For a client that cannot show the server's question (the Claude desktop
+# app). The launch option --native-confirm names the points for which the
+# SERVER asks the person itself, in a Windows message box on their own
+# screen. The rules stay those of any other question: the default button is
+# No, a yes that comes back faster than a person can answer (NO_DIALOG_MS)
+# is refused, the answer is audited (approved_by "native"), and a script
+# (code mode) or an unsupported protocol still fails closed. Only a bool
+# question can be asked this way, and only on Windows.
+
+_NATIVE_POINTS: frozenset[str] = frozenset()
+
+#: MessageBoxW flags: Yes/No, question icon, default button No, system modal
+#: look (stays on top), set foreground.
+_MB_YESNO = 0x00000004
+_MB_ICONQUESTION = 0x00000020
+_MB_DEFBUTTON2 = 0x00000100
+_MB_SETFOREGROUND = 0x00010000
+_MB_TOPMOST = 0x00040000
+_IDYES = 6
+NATIVE_TITLE = "SAP GUI MCP: confirm"
+_NATIVE_MAX_CHARS = 1500
+
+
+def set_native_confirm_points(points: Iterable[str]) -> None:
+    """Set at start-up from --native-confirm; no tool changes it."""
+    global _NATIVE_POINTS
+    _NATIVE_POINTS = frozenset(points)
+
+
+def native_confirm_points() -> frozenset[str]:
+    return _NATIVE_POINTS
+
+
+def _show_native_dialog(message: str) -> bool:
+    """Blocking Yes/No message box. True only for Yes. Windows only."""
+    import ctypes
+
+    text = message if len(message) <= _NATIVE_MAX_CHARS else (
+        message[:_NATIVE_MAX_CHARS] + " ...")
+    flags = (_MB_YESNO | _MB_ICONQUESTION | _MB_DEFBUTTON2
+             | _MB_SETFOREGROUND | _MB_TOPMOST)
+    return ctypes.windll.user32.MessageBoxW(None, text, NATIVE_TITLE, flags) == _IDYES
+
+
+def native_dialog_applies(point_list: list[str], response_type: Any) -> bool:
+    """Whether a question the client could not show may be asked natively:
+    the option is on for every point of the question, the question is a
+    plain yes/no, and this is Windows."""
+    return (
+        bool(point_list)
+        and set(point_list) <= _NATIVE_POINTS
+        and response_type is bool
+        and sys.platform == "win32"
+    )
+
+
+async def _native_answer(
+    *, message: str, log: Callable[..., None], remedy: str,
+) -> Answer:
+    """Ask the person in a native dialog. Fails closed: a no, a dialog that
+    cannot open, or a yes faster than a person can answer is not an approval."""
+    start = time.perf_counter()
+    try:
+        yes = await asyncio.to_thread(_show_native_dialog, message)
+    except Exception as exc:  # no window station, ctypes missing, ...
+        logger.info("native confirmation dialog could not be shown: %s", exc)
+        log("unsupported_client")
+        return Answer(False, CANNOT_ASK, None, 0.0, cannot_show_note(remedy),
+                      cannot_ask=NO_QUESTION_CLIENT)
+    elapsed = (time.perf_counter() - start) * 1000
+    if yes and elapsed < NO_DIALOG_MS:
+        log("declined", client_answer="accept")
+        return Answer(False, "decline", True, elapsed,
+                      fast_yes_note(elapsed, remedy))
+    if yes:
+        log("accepted", approved_by=APPROVED_BY_NATIVE)
+        return Answer(True, "accept", True, elapsed, "", APPROVED_BY_NATIVE)
+    log("declined")
+    return Answer(False, "decline", False, elapsed, "")
+
+
 async def ask_user(
     ctx: Any,
     *,
@@ -744,6 +834,10 @@ async def ask_user(
                 response_title=response_title, shown=shown, log=log,
             )
         except _NoQuestionError as exc:
+            if (exc.reason == NO_QUESTION_CLIENT
+                    and native_dialog_applies(point_list, response_type)):
+                return await _native_answer(message=message, log=log,
+                                            remedy=remedy)
             return no_question(exc.reason, str(exc), exc.note)
         if isinstance(found, Ask):
             return found
@@ -765,6 +859,9 @@ async def ask_user(
         try:
             result, elapsed = await timed_elicit(ctx, **kwargs)
         except McpError as exc:  # the client has no elicitation
+            if native_dialog_applies(point_list, response_type):
+                return await _native_answer(message=message, log=log,
+                                            remedy=remedy)
             return no_question(NO_QUESTION_CLIENT, str(exc), "")
         action, data = result.action, getattr(result, "data", None)
     accepted = action == "accept"

@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -57,6 +58,8 @@ from .confirmation import (
     build_relax_prompt,
     client_declared_dialogs,
     confirmed_key,
+    native_confirm_points,
+    set_native_confirm_points,
     effective_points,
     is_modern,
     is_save_button,
@@ -238,6 +241,10 @@ class ServerConfig:
     # program's (a reviewed script), not a person's. Command line only: no
     # tool sets or clears it.
     client_approves: List[str] = field(default_factory=list)
+    # --native-confirm: points for which, when the client cannot show the
+    # server's question, the server asks the person itself in a Windows
+    # dialog. Command line only: no tool sets or clears it.
+    native_confirm: List[str] = field(default_factory=list)
     # --detach-on-exit: server shutdown never closes a session, not even one
     # this server opened with sap_connect.
     detach_on_exit: bool = False
@@ -283,6 +290,13 @@ class ServerConfig:
                 f"Valid points: {', '.join(LAUNCH_APPROVABLE_POINTS)}"
             )
         self.client_approves = sorted(set(self.client_approves))
+        unknown = sorted(set(self.native_confirm) - set(LAUNCH_APPROVABLE_POINTS))
+        if unknown:
+            raise ValueError(
+                f"--native-confirm: unknown point(s) {', '.join(unknown)}. "
+                f"Valid points: {', '.join(LAUNCH_APPROVABLE_POINTS)}"
+            )
+        self.native_confirm = sorted(set(self.native_confirm))
         # Validated here: an unrecognised profile must not silently degrade
         # into "no restriction at all".
         if self.profile not in _PROFILES:
@@ -1323,6 +1337,19 @@ def _dialog_notice(ctx: Context) -> dict:
         return {}
     if declared:
         return {"client_declared_dialogs": True}
+    if native_confirm_points():
+        return {
+            "client_declared_dialogs": False,
+            "client_dialogs_note": (
+                "This client did not declare that it can show the server's "
+                "questions. For "
+                f"{', '.join(sorted(native_confirm_points()))} the server "
+                "asks the user in a Windows dialog on this PC (default "
+                "button No); tell the user to expect it and to answer it "
+                "there. Anything else it cannot ask is refused. "
+                f"More: {NO_DIALOG_DOCS}"
+            ),
+        }
     return {
         "client_declared_dialogs": False,
         "client_dialogs_note": (
@@ -3142,6 +3169,7 @@ def _settings_event(args, config: "ServerConfig", ts: str) -> dict:
         "profile": config.profile,
         "confirm": list(config.confirmation_floor),
         "client_approves": list(config.client_approves),
+        "native_confirm": list(config.native_confirm),
         "code_mode": bool(args.code_mode),
         "strict_errors": config.strict_errors,
         "detach_on_exit": config.detach_on_exit,
@@ -3236,6 +3264,18 @@ def main():
                              "counts (choices: "
                              f"{', '.join(LAUNCH_APPROVABLE_POINTS)}). Not "
                              "with --transport http or --code-mode")
+    parser.add_argument("--native-confirm", nargs="+", metavar="POINT",
+                        choices=list(LAUNCH_APPROVABLE_POINTS), default=[],
+                        help="For a client that cannot show the server's "
+                             "questions (the Claude desktop app): the server "
+                             "itself asks the person in a Windows Yes/No "
+                             "dialog (default button No) for these points, "
+                             "and only then lets the call go ahead "
+                             "(confirmed_by_native_dialog, approved_by "
+                             "native). A client that can show the question "
+                             "is asked as before. Windows, stdio only, not "
+                             "with --code-mode (choices: "
+                             f"{', '.join(LAUNCH_APPROVABLE_POINTS)})")
     parser.add_argument("--detach-on-exit", action="store_true",
                         help="On shutdown, detach from every SAP session and "
                              "close none, not even sessions this server "
@@ -3268,6 +3308,13 @@ def main():
                      "--transport http")
     if args.client_approves and args.code_mode:
         parser.error("--client-approves cannot be used with --code-mode")
+    if args.native_confirm and args.transport == "http":
+        parser.error("--native-confirm works over stdio only, not with "
+                     "--transport http")
+    if args.native_confirm and args.code_mode:
+        parser.error("--native-confirm cannot be used with --code-mode")
+    if args.native_confirm and sys.platform != "win32":
+        parser.error("--native-confirm needs Windows")
 
     if args.debug:
         logging.basicConfig(level=logging.DEBUG)
@@ -3325,9 +3372,14 @@ def main():
         profile=args.profile,
         confirmation_floor=list(args.confirm or []),
         client_approves=list(args.client_approves or []),
+        native_confirm=list(args.native_confirm or []),
         detach_on_exit=args.detach_on_exit,
         strict_errors=args.strict_errors or strict_errors_from_env(os.environ),
     )
+    set_native_confirm_points(config.native_confirm)
+    if config.native_confirm:
+        logger.info("Native confirmation dialog on for: %s",
+                    ", ".join(config.native_confirm))
     if config.strict_errors:
         logger.info("Strict errors: failed results are returned with isError")
 

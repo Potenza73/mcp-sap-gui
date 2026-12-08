@@ -20,6 +20,7 @@ DEFAULTS = {
     "profile": "full",
     "confirm": [],
     "client_approves": [],
+    "native_confirm": [],
     "code_mode": False,
     "strict_errors": False,
     "detach_on_exit": False,
